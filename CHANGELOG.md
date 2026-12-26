@@ -27,7 +27,7 @@
 
 - 项目采用 **MIT + NO CLAUDE License（MITNC-1.0）**（source-available，非 OSI 开源）；许可证文本来自
   [the-shop/mitnc](https://github.com/the-shop/mitnc) 的冻结版本 `c60939f`，版权行替换为 `LofiGuard contributors`。
-- 补充公开版 README、GitHub Actions CI 和可自动定位 Python 的 VBS 启动脚本。
+- 补充公开版 README 和可自动定位 Python 的 VBS 启动脚本。
 
 ## [1.0.0] - 2026-12-26
 
