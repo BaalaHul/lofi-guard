@@ -1,0 +1,8 @@
+{
+  "protected_processes": [
+    "LofiPlayer.exe"
+  ],
+  "state_file": "player.state",
+  "voice_process": "wetype_update.exe",
+  "poll_interval_ms": 20
+}

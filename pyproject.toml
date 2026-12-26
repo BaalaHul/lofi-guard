@@ -1,0 +1,9 @@
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [".venv", "logs", ".tmp"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# 中文文案使用全角标点，不需要按英文标点规则告警。
+ignore = ["RUF001", "RUF002", "RUF003"]
