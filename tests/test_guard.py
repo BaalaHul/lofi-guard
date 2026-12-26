@@ -6,20 +6,42 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lofi_guard import (
     AudioSessionInfo,
+    ConfigError,
     GuardConfig,
     GuardEngine,
     GuardStatus,
+    LowLevelHotkey,
+    load_config,
     read_player_state,
 )
 
 
 def player_line(state: str = "playing", muted: bool = False) -> str:
     return f"{state}|1|1|2|1000|4000|0|97|{1 if muted else 0}|Track"
+
+
+BASE_CONFIG: dict[str, Any] = {
+    "protected_processes": ["LofiPlayer.exe"],
+    "state_file": "player.state",
+    "voice_process": "wetype_update.exe",
+    "hotkey": "RAlt",
+    "hotkey_probe_ms": 1500,
+    "poll_interval_ms": 20,
+    "idle_poll_interval_ms": 10000,
+}
+
+
+def test_config(**overrides: Any) -> GuardConfig:
+    raw = dict(BASE_CONFIG)
+    raw.update(overrides)
+    return GuardConfig.from_mapping(raw)
 
 
 class FakeClock:
@@ -61,7 +83,7 @@ class GuardEngineTests(unittest.TestCase):
         self.status = GuardStatus()
         self.engine = GuardEngine(
             self.backend,
-            GuardConfig(),
+            test_config(),
             status=self.status,
             clock=self.clock,
         )
@@ -250,39 +272,110 @@ class GuardEngineTests(unittest.TestCase):
             def capture_active(self) -> bool:
                 raise RuntimeError("audio endpoint unavailable")
 
-        engine = GuardEngine(BrokenBackend(), GuardConfig(), clock=self.clock)
+        engine = GuardEngine(BrokenBackend(), test_config(), clock=self.clock)
         engine.tick(self.clock.advance())
         self.assertFalse(engine.status.capture_active)
 
 
 class ConfigAndStateTests(unittest.TestCase):
-    def test_defaults(self) -> None:
-        config = GuardConfig.from_mapping({})
+    def test_repository_config_is_complete(self) -> None:
+        config = load_config()
         self.assertEqual(config.protected_processes, ("LofiPlayer.exe",))
+        self.assertEqual(config.state_file, "player.state")
         self.assertEqual(config.voice_process, "wetype_update.exe")
+        self.assertEqual(config.hotkey, "RALT")
+        self.assertEqual(config.hotkey_probe_ms, 1500)
         self.assertEqual(config.poll_interval_ms, 20)
+        self.assertEqual(config.idle_poll_interval_ms, 10000)
 
-    def test_accepts_custom_protected_process(self) -> None:
-        config = GuardConfig.from_mapping(
-            {
-                "protected_processes": ["LofiPlayer.exe", "LocalMusic.exe"],
-                "poll_interval_ms": 50,
-            }
+    def test_no_builtin_defaults_missing_fields_are_rejected(self) -> None:
+        for key in BASE_CONFIG:
+            raw = dict(BASE_CONFIG)
+            raw.pop(key)
+            with self.subTest(missing=key), self.assertRaises(ConfigError):
+                GuardConfig.from_mapping(raw)
+
+    def test_guard_config_requires_all_values(self) -> None:
+        with self.assertRaises(TypeError):
+            GuardConfig()  # type: ignore[call-arg]
+
+    def test_accepts_custom_values(self) -> None:
+        config = test_config(
+            protected_processes=["LofiPlayer.exe", "LocalMusic.exe"],
+            hotkey="LAlt",
+            hotkey_probe_ms=2500,
+            poll_interval_ms=50,
+            idle_poll_interval_ms=250,
         )
         self.assertEqual(config.protected_processes, ("LofiPlayer.exe", "LocalMusic.exe"))
+        self.assertEqual(config.hotkey, "LALT")
+        self.assertEqual(config.hotkey_probe_ms, 2500)
         self.assertEqual(config.poll_interval_ms, 50)
+        self.assertEqual(config.idle_poll_interval_ms, 250)
+
+    def test_hotkey_normalization_and_disable(self) -> None:
+        for raw, expected in (
+            ("RAlt", "RALT"),
+            ("r-alt", "RALT"),
+            ("Right_Shift", "RIGHTSHIFT"),
+            ("", ""),
+            (None, ""),
+            ("none", ""),
+            (" OFF ", ""),
+        ):
+            with self.subTest(raw=raw):
+                if expected == "RIGHTSHIFT":
+                    # Right Shift 的拼写不在支持表里，应当明确拒绝，而不是悄悄变成别的键。
+                    with self.assertRaises(ConfigError):
+                        test_config(hotkey=raw)
+                    continue
+                self.assertEqual(test_config(hotkey=raw).hotkey, expected)
 
     def test_rejects_invalid_values(self) -> None:
-        for raw in (
+        for overrides in (
             {"protected_processes": []},
             {"protected_processes": ["not-an-exe"]},
+            {"state_file": ""},
+            {"voice_process": ""},
+            {"voice_process": "wetype_update"},
+            {"hotkey": "F13"},
+            {"hotkey": 42},
+            {"hotkey_probe_ms": -1},
+            {"hotkey_probe_ms": 10001},
+            {"hotkey_probe_ms": "1500"},
             {"poll_interval_ms": 1},
             {"poll_interval_ms": 5000},
-            {"voice_process": ""},
-            {"state_file": ""},
+            {"poll_interval_ms": True},
+            {"idle_poll_interval_ms": 50},
+            {"idle_poll_interval_ms": 60001},
+            {"idle_poll_interval_ms": 10, "poll_interval_ms": 20},
         ):
-            with self.subTest(raw=raw), self.assertRaises(ValueError):
-                GuardConfig.from_mapping(raw)
+            with self.subTest(overrides=overrides), self.assertRaises(ConfigError):
+                test_config(**overrides)
+
+    def test_load_config_missing_or_invalid_file_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with self.assertRaises(ConfigError):
+                load_config(base / "missing.json")
+
+            invalid_json = base / "invalid.json"
+            invalid_json.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(invalid_json)
+
+            missing_key = base / "missing-key.json"
+            missing_key.write_text('{"protected_processes": ["A.exe"]}', encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(missing_key)
+
+            valid = base / "valid.json"
+            import json
+
+            valid.write_text(json.dumps(BASE_CONFIG), encoding="utf-8")
+            loaded = load_config(valid)
+            self.assertEqual(loaded.hotkey, "RALT")
+            self.assertEqual(loaded.idle_poll_interval_ms, 10000)
 
     def test_player_state_parsing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -300,6 +393,105 @@ class ConfigAndStateTests(unittest.TestCase):
             (base / "player.state").write_text("garbage", encoding="utf-8")
             self.assertIsNone(read_player_state(str(exe), "player.state"))
             self.assertIsNone(read_player_state("", "player.state"))
+
+
+class HotkeySchedulingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clock = FakeClock()
+        self.backend = FakeBackend()
+        self.engine = GuardEngine(self.backend, test_config(), clock=self.clock)
+        self.engine._hotkey_gating = True
+        self.lofi = AudioSessionInfo(
+            key="lofi-1",
+            pid=101,
+            process_name="LofiPlayer.exe",
+            exe=str(Path(self.tmp.name) / "LofiPlayer.exe"),
+            state=1,
+            muted=False,
+        )
+        self.backend.sessions.append(self.lofi)
+
+    def write_state(self) -> None:
+        (Path(self.tmp.name) / "player.state").write_text(player_line(), encoding="utf-8")
+
+    def test_idle_without_hotkey_activity_uses_slow_polling(self) -> None:
+        self.assertEqual(self.engine.current_poll_interval_ms(), 10000)
+
+    def test_hotkey_down_starts_finite_active_probe(self) -> None:
+        self.clock.now = 100.0
+        self.engine._on_hotkey_down()
+        self.assertTrue(self.engine._wake_event.is_set())
+        self.assertEqual(self.engine.current_poll_interval_ms(100.0), 20)
+        self.assertEqual(self.engine.current_poll_interval_ms(101.499), 20)
+        # 探测窗口结束后即使没有解除成功，也回到空闲兜底
+        self.assertEqual(self.engine.current_poll_interval_ms(101.5), 10000)
+
+    def test_successful_unmute_ends_active_probe_immediately(self) -> None:
+        self.backend.capture = True
+        self.write_state()
+        self.engine._on_hotkey_down()
+        self.assertEqual(self.engine.current_poll_interval_ms(self.clock.now), 20)
+        self.engine.tick(self.clock.now)
+        self.lofi.muted = True
+        self.clock.advance(0.02)
+        self.engine.tick(self.clock.now)
+        self.assertEqual(self.backend.mute_calls, [("lofi-1", False)])
+        # 不等待 1.5 秒超时，也不再依赖按键之后是否仍被按住
+        self.assertEqual(self.engine.current_poll_interval_ms(self.clock.now), 10000)
+
+    def test_release_does_not_trigger_extra_polling(self) -> None:
+        self.clock.now = 5.0
+        self.engine._on_hotkey_down()
+        self.engine._wake_event.clear()
+        self.engine._on_hotkey_up()
+        self.assertFalse(self.engine._wake_event.is_set())
+        self.assertEqual(self.engine.current_poll_interval_ms(5.01), 20)
+        self.assertEqual(self.engine.current_poll_interval_ms(6.5), 10000)
+
+    def test_next_hotkey_down_starts_a_new_probe_after_success(self) -> None:
+        self.backend.capture = True
+        self.write_state()
+        self.engine._on_hotkey_down()
+        self.engine.tick(self.clock.now)
+        self.lofi.muted = True
+        self.clock.advance(0.02)
+        self.engine.tick(self.clock.now)
+        self.assertEqual(self.engine.current_poll_interval_ms(self.clock.now), 10000)
+        self.clock.advance(3.0)
+        self.engine._on_hotkey_down()
+        self.assertEqual(self.engine.current_poll_interval_ms(self.clock.now), 20)
+
+    def test_disabled_hotkey_keeps_fast_polling(self) -> None:
+        engine = GuardEngine(FakeBackend(), test_config(hotkey=""), clock=self.clock)
+        self.assertEqual(engine.current_poll_interval_ms(), 20)
+        self.assertFalse(engine._hotkey_gating)
+
+    def test_hook_failure_fallback_keeps_fast_polling(self) -> None:
+        self.engine._hotkey_gating = False
+        self.assertEqual(self.engine.current_poll_interval_ms(), 20)
+
+    def test_zero_idle_interval_disables_fallback(self) -> None:
+        engine = GuardEngine(FakeBackend(), test_config(idle_poll_interval_ms=0), clock=self.clock)
+        engine._hotkey_gating = True
+        self.assertEqual(engine.current_poll_interval_ms(), 0)
+        engine._on_hotkey_down()
+        self.assertEqual(engine.current_poll_interval_ms(), 20)
+
+
+class HotkeyMatchingTests(unittest.TestCase):
+    def test_right_alt_matches_specific_and_extended_generic_only(self) -> None:
+        listener = LowLevelHotkey("RALT", lambda: None, lambda: None)
+        # 右 Alt 的专用虚拟键
+        self.assertTrue(listener._matches(SimpleNamespace(vkCode=0xA5, flags=0)))
+        self.assertTrue(listener._matches(SimpleNamespace(vkCode=0xA5, flags=1)))
+        # 通用 VK_MENU 只有在带扩展位时才是右 Alt
+        self.assertTrue(listener._matches(SimpleNamespace(vkCode=0x12, flags=1)))
+        self.assertFalse(listener._matches(SimpleNamespace(vkCode=0x12, flags=0)))
+        # 左 Alt 或其它键不应触发
+        self.assertFalse(listener._matches(SimpleNamespace(vkCode=0xA4, flags=0)))
+        self.assertFalse(listener._matches(SimpleNamespace(vkCode=0x70, flags=0)))
 
 
 if __name__ == "__main__":

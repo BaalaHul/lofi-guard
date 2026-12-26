@@ -3,9 +3,9 @@
 工作原理
 --------
 微信输入法录音时会枚举默认播放设备上的其它音频会话并调用 ISimpleAudioVolume::SetMute(TRUE)，
-录音结束后再恢复。LofiGuard 以 20ms 轮询监听 wetype_update.exe 的麦克风会话和受保护播放器
-的会话静音状态；一旦发现受保护会话在录音期间被微信输入法静音，就只把该会话恢复为非静音。
-其它应用的音频会话完全不会被本工具修改，仍由微信输入法正常静音和恢复。
+录音结束后再恢复。LofiGuard 用低级键盘钩子旁路观察配置的触发键（默认右 Alt）；每次按下触发键后
+最多探测一小段时间（默认 1.5 秒），一旦把受保护会话恢复为非静音就立即停止轮询，空闲时只按配置
+间隔做低频兜底。其它应用的音频会话完全不会被本工具修改。
 """
 
 from __future__ import annotations
@@ -21,13 +21,14 @@ import threading
 import time
 import winreg
 from collections.abc import Callable
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Protocol
 
 APP_NAME = "LofiGuard"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 PROJECT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = PROJECT_DIR / "config.json"
 LOG_DIR = PROJECT_DIR / "logs"
@@ -47,11 +48,17 @@ SESSION_STATE_ACTIVE = 1
 
 log = logging.getLogger(APP_NAME)
 
-DEFAULT_CONFIG: dict[str, Any] = {
-    "protected_processes": ["LofiPlayer.exe"],
-    "state_file": "player.state",
-    "voice_process": "wetype_update.exe",
-    "poll_interval_ms": 20,
+# 低级键盘钩子旁路观察触发键的匹配表。
+# 每项为 (vkCode, 必须置位的 flags, 必须清零的 flags)；最后一项兼容通用 VK_MENU/VK_CONTROL
+# 加扩展键位的情况。
+_LLKHF_EXTENDED = 0x01
+HOTKEY_SPECS: dict[str, tuple[tuple[int, int, int], ...]] = {
+    "RALT": ((0xA5, 0, 0), (0x12, _LLKHF_EXTENDED, 0)),
+    "LALT": ((0xA4, 0, 0), (0x12, 0, _LLKHF_EXTENDED)),
+    "RCTRL": ((0xA3, 0, 0), (0x11, _LLKHF_EXTENDED, 0)),
+    "LCTRL": ((0xA2, 0, 0), (0x11, 0, _LLKHF_EXTENDED)),
+    "RSHIFT": ((0xA1, 0, 0),),
+    "LSHIFT": ((0xA0, 0, 0),),
 }
 
 
@@ -60,55 +67,105 @@ DEFAULT_CONFIG: dict[str, Any] = {
 # ---------------------------------------------------------------------------
 
 
+class ConfigError(ValueError):
+    """配置文件缺失、格式错误或字段无效。"""
+
+
+def _require_mapping_int(raw: dict[str, Any], key: str, minimum: int, maximum: int) -> int:
+    value = raw[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{key} 必须是数字")
+    value = int(value)
+    if not minimum <= value <= maximum:
+        raise ConfigError(f"{key} 允许范围是 {minimum}–{maximum}")
+    return value
+
+
 @dataclass(frozen=True)
 class GuardConfig:
-    protected_processes: tuple[str, ...] = ("LofiPlayer.exe",)
-    state_file: str = "player.state"
-    voice_process: str = "wetype_update.exe"
-    poll_interval_ms: int = 20
+    """配置全部来自 config.json；这里不保留任何内置默认值。"""
+
+    protected_processes: tuple[str, ...]
+    state_file: str
+    voice_process: str
+    hotkey: str
+    hotkey_probe_ms: int
+    poll_interval_ms: int
+    idle_poll_interval_ms: int
 
     @classmethod
     def from_mapping(cls, raw: Any) -> GuardConfig:
         if not isinstance(raw, dict):
-            raise ValueError("配置根节点必须是 JSON 对象")
+            raise ConfigError("配置根节点必须是 JSON 对象")
+        required = (
+            "protected_processes",
+            "state_file",
+            "voice_process",
+            "hotkey",
+            "hotkey_probe_ms",
+            "poll_interval_ms",
+            "idle_poll_interval_ms",
+        )
+        missing = [key for key in required if key not in raw]
+        if missing:
+            raise ConfigError("配置缺少字段：" + ", ".join(missing))
 
-        processes = raw.get("protected_processes", DEFAULT_CONFIG["protected_processes"])
+        processes = raw["protected_processes"]
         if isinstance(processes, str):
             processes = [processes]
         if not isinstance(processes, (list, tuple)):
-            raise ValueError("protected_processes 必须是字符串列表")
+            raise ConfigError("protected_processes 必须是字符串列表")
         cleaned: list[str] = []
         for name in processes:
             if not isinstance(name, str) or not name.strip():
-                raise ValueError("protected_processes 不能包含空名称")
+                raise ConfigError("protected_processes 不能包含空名称")
             value = name.strip()
             if not value.lower().endswith(".exe"):
-                raise ValueError(f"protected_processes 需要写进程文件名（.exe）：{value}")
+                raise ConfigError(f"protected_processes 需要写进程文件名（.exe）：{value}")
             if value.lower() not in (x.lower() for x in cleaned):
                 cleaned.append(value)
         if not cleaned:
-            raise ValueError("protected_processes 不能为空")
+            raise ConfigError("protected_processes 不能为空")
 
-        state_file = raw.get("state_file", DEFAULT_CONFIG["state_file"])
+        state_file = raw["state_file"]
         if not isinstance(state_file, str) or not state_file.strip():
-            raise ValueError("state_file 必须是非空字符串")
+            raise ConfigError("state_file 必须是非空字符串")
 
-        voice_process = raw.get("voice_process", DEFAULT_CONFIG["voice_process"])
+        voice_process = raw["voice_process"]
         if not isinstance(voice_process, str) or not voice_process.strip().lower().endswith(".exe"):
-            raise ValueError("voice_process 必须是 .exe 进程名")
+            raise ConfigError("voice_process 必须是 .exe 进程名")
 
-        interval = raw.get("poll_interval_ms", DEFAULT_CONFIG["poll_interval_ms"])
-        if isinstance(interval, bool) or not isinstance(interval, (int, float)):
-            raise ValueError("poll_interval_ms 必须是数字")
-        interval = int(interval)
-        if not 10 <= interval <= 1000:
-            raise ValueError("poll_interval_ms 允许范围是 10–1000")
+        raw_hotkey = raw["hotkey"]
+        if raw_hotkey is None:
+            hotkey = ""
+        elif isinstance(raw_hotkey, str):
+            hotkey = raw_hotkey.strip().upper().replace("_", "").replace("-", "")
+        else:
+            raise ConfigError("hotkey 必须是字符串或 null")
+        if hotkey in ("", "NONE", "OFF", "DISABLED"):
+            hotkey = ""
+        elif hotkey not in HOTKEY_SPECS:
+            supported = ", ".join(HOTKEY_SPECS)
+            raise ConfigError(
+                f"不支持的 hotkey：{raw_hotkey!r}；可选 {supported}，或留空/null 关闭"
+            )
+
+        probe_ms = _require_mapping_int(raw, "hotkey_probe_ms", 100, 10000)
+        interval = _require_mapping_int(raw, "poll_interval_ms", 10, 1000)
+        idle_interval = _require_mapping_int(raw, "idle_poll_interval_ms", 0, 60000)
+        if idle_interval != 0 and idle_interval < 100:
+            raise ConfigError("idle_poll_interval_ms 允许 0（关闭兜底）或 100–60000")
+        if idle_interval != 0 and idle_interval < interval:
+            raise ConfigError("idle_poll_interval_ms 为 0 或不能小于 poll_interval_ms")
 
         return cls(
             protected_processes=tuple(cleaned),
             state_file=state_file.strip(),
             voice_process=voice_process.strip(),
+            hotkey=hotkey,
+            hotkey_probe_ms=probe_ms,
             poll_interval_ms=interval,
+            idle_poll_interval_ms=idle_interval,
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -116,31 +173,28 @@ class GuardConfig:
             "protected_processes": list(self.protected_processes),
             "state_file": self.state_file,
             "voice_process": self.voice_process,
+            "hotkey": self.hotkey or None,
+            "hotkey_probe_ms": self.hotkey_probe_ms,
             "poll_interval_ms": self.poll_interval_ms,
+            "idle_poll_interval_ms": self.idle_poll_interval_ms,
         }
 
 
 def load_config(path: Path = CONFIG_PATH) -> GuardConfig:
-    if not path.exists():
-        try:
-            save_config(GuardConfig(), path)
-            log.info("未找到配置，已生成默认配置：%s", path)
-        except OSError as exc:
-            log.warning("无法写入默认配置（使用内置默认值）：%s", exc)
-        return GuardConfig()
+    """读取配置。缺失或无效时抛出 ConfigError，绝不静默回退到内置默认值。"""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        return GuardConfig.from_mapping(raw)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        log.error("配置文件无效，改用内置默认值：%s", exc)
-        return GuardConfig()
-
-
-def save_config(config: GuardConfig, path: Path = CONFIG_PATH) -> None:
-    path.write_text(
-        json.dumps(config.to_mapping(), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError as exc:
+        raise ConfigError(f"找不到配置文件：{path}") from exc
+    except OSError as exc:
+        raise ConfigError(f"无法读取配置文件 {path}：{exc}") from exc
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(
+            f"config.json 不是有效的 JSON（第 {exc.lineno} 行第 {exc.colno} 列）：{exc.msg}"
+        ) from exc
+    return GuardConfig.from_mapping(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -197,8 +251,10 @@ class AudioBackend(Protocol):
 
 try:  # 仅在 Windows 上可用；单元测试可以注入假后端，无需导入成功。
     import psutil
-    from pycaw.api.audiopolicy import IAudioSessionControl2
-    from pycaw.constants import DEVICE_STATE, EDataFlow
+    from comtypes import CLSCTX_ALL, CoCreateInstance
+    from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
+    from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+    from pycaw.constants import DEVICE_STATE, CLSID_MMDeviceEnumerator, EDataFlow
     from pycaw.utils import AudioSession, AudioUtilities
 
     _AUDIO_IMPORT_ERROR: Exception | None = None
@@ -208,13 +264,42 @@ except Exception as exc:  # pragma: no cover - 仅在依赖缺失时触发
 
 
 class WindowsAudioBackend:
-    """对 pycaw/comtypes 的薄封装。所有方法应在同一个已 CoInitialize 的线程里调用。"""
+    """对 pycaw/comtypes 的薄封装。所有方法应在同一个已 CoInitialize 的线程里调用。
+
+    枚举时只调用 EnumAudioEndpoints 并直接 Activate 会话管理器，不再用
+    AudioUtilities.GetAllDevices()/CreateDevice()：后者会读取整套设备属性，单次就耗时约 80ms。
+    设备友好名按端点 id 缓存，只在新设备第一次出现时读取一次。
+    """
 
     def __init__(self, voice_process: str) -> None:
         if _AUDIO_IMPORT_ERROR is not None:
             raise RuntimeError(f"音频依赖未安装或不完整：{_AUDIO_IMPORT_ERROR}")
         self.voice_process = voice_process.lower()
         self._process_cache: dict[int, tuple[str | None, str]] = {}
+        self._device_names: dict[str, str] = {}
+
+    @staticmethod
+    def _active_endpoints(data_flow: int) -> list[Any]:
+        enumerator = CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, CLSCTX_ALL)
+        collection = enumerator.EnumAudioEndpoints(data_flow, DEVICE_STATE.ACTIVE.value)
+        return [collection.Item(index) for index in range(collection.GetCount())]
+
+    def _device_name(self, device: Any) -> str:
+        device_id = str(device.GetId())
+        cached = self._device_names.get(device_id)
+        if cached is not None:
+            return cached
+        name = ""
+        try:
+            name = str(AudioUtilities.CreateDevice(device).FriendlyName or "")
+        except Exception:
+            name = ""
+        if not name:
+            name = f"设备 {device_id[-8:]}"
+        if len(self._device_names) >= 64:
+            self._device_names.clear()
+        self._device_names[device_id] = name
+        return name
 
     def _process_info(self, pid: int) -> tuple[str | None, str]:
         cached = self._process_cache.get(pid)
@@ -240,7 +325,10 @@ class WindowsAudioBackend:
     def _iter_device_sessions(device: Any):
         """逐个产出一个音频端点上的会话，跳过激活失败或已过期的会话。"""
         try:
-            enumerator = device.AudioSessionManager.GetSessionEnumerator()
+            manager = device.Activate(IAudioSessionManager2._iid_, CLSCTX_ALL, None).QueryInterface(
+                IAudioSessionManager2
+            )
+            enumerator = manager.GetSessionEnumerator()
         except Exception:
             return
         for index in range(enumerator.GetCount()):
@@ -256,11 +344,7 @@ class WindowsAudioBackend:
         耳机插入后，系统默认麦克风可能变成耳机自带麦克风，而微信输入法仍从另一个
         麦克风（例如 Realtek 麦克风阵列）采集；只检查默认麦克风会漏掉录音状态。
         """
-        devices = AudioUtilities.GetAllDevices(
-            data_flow=EDataFlow.eCapture.value,
-            device_state=DEVICE_STATE.ACTIVE.value,
-        )
-        for device in devices:
+        for device in self._active_endpoints(EDataFlow.eCapture.value):
             for session in self._iter_device_sessions(device):
                 try:
                     name, _ = self._process_info(int(session.ProcessId))
@@ -278,12 +362,8 @@ class WindowsAudioBackend:
         """所有活动播放设备上属于受保护进程的会话（只读枚举，不修改任何会话）。"""
         wanted = {name.lower() for name in process_names}
         result: list[AudioSessionInfo] = []
-        devices = AudioUtilities.GetAllDevices(
-            data_flow=EDataFlow.eRender.value,
-            device_state=DEVICE_STATE.ACTIVE.value,
-        )
-        for device in devices:
-            device_name = str(getattr(device, "FriendlyName", "") or "")
+        for device in self._active_endpoints(EDataFlow.eRender.value):
+            device_name = self._device_name(device)
             for session in self._iter_device_sessions(device):
                 try:
                     pid = int(session.ProcessId)
@@ -317,12 +397,8 @@ class WindowsAudioBackend:
     def describe_playback_sessions(self) -> list[dict[str, Any]]:
         """诊断用：列出所有活动播放设备上的全部会话。"""
         rows: list[dict[str, Any]] = []
-        devices = AudioUtilities.GetAllDevices(
-            data_flow=EDataFlow.eRender.value,
-            device_state=DEVICE_STATE.ACTIVE.value,
-        )
-        for device in devices:
-            device_name = str(getattr(device, "FriendlyName", "") or "")
+        for device in self._active_endpoints(EDataFlow.eRender.value):
+            device_name = self._device_name(device)
             for session in self._iter_device_sessions(device):
                 try:
                     pid = int(session.ProcessId)
@@ -344,12 +420,8 @@ class WindowsAudioBackend:
     def describe_voice_capture_sessions(self) -> list[dict[str, Any]]:
         """诊断用：列出所有活动麦克风上录音进程的采集会话。"""
         rows: list[dict[str, Any]] = []
-        devices = AudioUtilities.GetAllDevices(
-            data_flow=EDataFlow.eCapture.value,
-            device_state=DEVICE_STATE.ACTIVE.value,
-        )
-        for device in devices:
-            device_name = str(getattr(device, "FriendlyName", "") or "")
+        for device in self._active_endpoints(EDataFlow.eCapture.value):
+            device_name = self._device_name(device)
             for session in self._iter_device_sessions(device):
                 try:
                     pid = int(session.ProcessId)
@@ -366,6 +438,184 @@ class WindowsAudioBackend:
                 except Exception:
                     continue
         return rows
+
+
+# ---------------------------------------------------------------------------
+# 触发键监听（低级键盘钩子，只旁路观察、不拦截按键）
+# ---------------------------------------------------------------------------
+
+
+_WH_KEYBOARD_LL = 13
+_WM_KEYDOWN = 0x0100
+_WM_KEYUP = 0x0101
+_WM_SYSKEYDOWN = 0x0104
+_WM_SYSKEYUP = 0x0105
+_WM_QUIT = 0x0012
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class LowLevelHotkey:
+    """在独立线程里安装 WH_KEYBOARD_LL，只识别配置的触发键。
+
+    钩子回调只做键码比较和两个轻量回调（设置时间戳/唤醒事件），不进行任何 COM 或日志 IO。
+    返回 CallNextHookEx 的值，不拦截按键；其它按键不会记录、也不会传给引擎。
+    """
+
+    def __init__(
+        self,
+        hotkey: str,
+        on_down: Callable[[], None],
+        on_up: Callable[[], None],
+    ) -> None:
+        if hotkey not in HOTKEY_SPECS:
+            raise ValueError(f"unsupported hotkey: {hotkey}")
+        self.hotkey = hotkey
+        self._specs = HOTKEY_SPECS[hotkey]
+        self._on_down = on_down
+        self._on_up = on_up
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._ok = False
+        self._error = ""
+        self._thread_id = 0
+        self._hook: Any = None
+        self._hook_proc: Any = None
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._configure_signatures()
+
+    @property
+    def error(self) -> str:
+        return self._error
+
+    def _configure_signatures(self) -> None:
+        user32 = self._user32
+        kernel32 = self._kernel32
+        self._hook_proc_type = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+        )
+        user32.SetWindowsHookExW.argtypes = [
+            ctypes.c_int,
+            self._hook_proc_type,
+            wintypes.HANDLE,
+            wintypes.DWORD,
+        ]
+        user32.SetWindowsHookExW.restype = wintypes.HANDLE
+        user32.CallNextHookEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        user32.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.GetMessageW.restype = ctypes.c_int
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.PostThreadMessageW.argtypes = [
+            wintypes.DWORD,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.PostThreadMessageW.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    def start(self, timeout: float = 2.0) -> bool:
+        if self._thread is not None:
+            return self._ok
+        self._thread = threading.Thread(target=self._run, name="LofiGuardHotkey", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout):
+            self._error = "热键监听线程启动超时"
+            return False
+        return self._ok
+
+    def stop(self) -> None:
+        thread = self._thread
+        if thread is None:
+            return
+        if thread.is_alive() and self._thread_id:
+            with contextlib.suppress(Exception):
+                self._user32.PostThreadMessageW(self._thread_id, _WM_QUIT, 0, 0)
+        thread.join(timeout=1.5)
+
+    def _run(self) -> None:
+        user32 = self._user32
+        self._thread_id = int(self._kernel32.GetCurrentThreadId())
+        try:
+            self._hook_proc = self._hook_proc_type(self._hook_callback)
+            self._hook = user32.SetWindowsHookExW(_WH_KEYBOARD_LL, self._hook_proc, None, 0)
+            if not self._hook:
+                self._error = f"SetWindowsHookExW 失败，WinError {ctypes.get_last_error()}"
+                return
+            # 确保本线程有消息队列，这样 stop() 可以用 PostThreadMessageW(WM_QUIT)
+            # 唤醒 GetMessageW。
+            msg = wintypes.MSG()
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+            self._ok = True
+            self._ready.set()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception as exc:  # 线程内异常要带回给 start()，否则引擎无法回退
+            self._error = str(exc)
+        finally:
+            self._ready.set()
+            hook = self._hook
+            self._hook = None
+            if hook:
+                with contextlib.suppress(Exception):
+                    user32.UnhookWindowsHookEx(hook)
+
+    def _matches(self, kb: _KBDLLHOOKSTRUCT) -> bool:
+        flags = int(kb.flags)
+        for vk_code, required, forbidden in self._specs:
+            if (
+                int(kb.vkCode) == vk_code
+                and (flags & required) == required
+                and (flags & forbidden) == 0
+            ):
+                return True
+        return False
+
+    def _hook_callback(self, code: int, w_param: int, l_param: int) -> int:
+        try:
+            if code == 0:
+                kb = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                if self._matches(kb):
+                    if w_param in (_WM_KEYDOWN, _WM_SYSKEYDOWN):
+                        self._on_down()
+                    elif w_param in (_WM_KEYUP, _WM_SYSKEYUP):
+                        self._on_up()
+        except Exception:
+            # 回调里绝不能把异常抛回 user32；也不做日志，避免在钩子内产生 IO。
+            pass
+        return int(self._user32.CallNextHookEx(self._hook, code, w_param, l_param))
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +658,11 @@ class GuardEngine:
         self._total_interventions = 0
         self._consecutive_errors = 0
         self._last_error_log_at = 0.0
+        self._wake_event = threading.Event()
+        self._hotkey_listener: LowLevelHotkey | None = None
+        self._hotkey_gating = False
+        self._episode_active = False
+        self._episode_deadline: float | None = None
 
     # -- 外部控制 ---------------------------------------------------------
 
@@ -445,6 +700,7 @@ class GuardEngine:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
 
     def join(self, timeout: float | None = None) -> None:
         if self._thread is not None:
@@ -453,25 +709,108 @@ class GuardEngine:
     def run_loop(self, run_seconds: float | None = None) -> None:
         """在当前线程运行；调用方负责 CoInitialize（start_thread 已处理）。"""
         deadline = None if run_seconds is None else self.clock() + max(0.0, run_seconds)
-        interval = self.config.poll_interval_ms / 1000.0
-        while not self._stop_event.is_set():
-            now = self.clock()
-            if deadline is not None and now >= deadline:
-                break
-            started = self.clock()
-            try:
-                self.tick(started)
-            except Exception:
-                # tick 已尽量吞掉异常；这里兜底，防止轮询线程因意外错误退出。
-                log.exception("轮询发生未预期错误")
-            elapsed = self.clock() - started
-            wait = max(0.0, interval - elapsed)
-            if deadline is not None:
-                wait = min(wait, max(0.0, deadline - self.clock()))
-            if wait > 0:
-                self._stop_event.wait(wait)
-            elif elapsed <= 0:
-                time.sleep(interval)
+        self._hotkey_gating = False
+        self._episode_active = False
+        self._episode_deadline = None
+        listener: LowLevelHotkey | None = None
+        if self.config.hotkey:
+            candidate = LowLevelHotkey(self.config.hotkey, self._on_hotkey_down, self._on_hotkey_up)
+            if candidate.start():
+                listener = candidate
+                self._hotkey_listener = candidate
+                self._hotkey_gating = True
+                idle_text = (
+                    f"{self.config.idle_poll_interval_ms} ms"
+                    if self.config.idle_poll_interval_ms
+                    else "关闭"
+                )
+                log.info(
+                    "触发键监听已启用：%s；按下后最多探测 %d ms（每 %d ms），解除成功即停；"
+                    "空闲兜底：%s",
+                    self.config.hotkey,
+                    self.config.hotkey_probe_ms,
+                    self.config.poll_interval_ms,
+                    idle_text,
+                )
+            else:
+                log.warning(
+                    "触发键 %s 监听失败（%s），回退为每 %d ms 持续轮询",
+                    self.config.hotkey,
+                    candidate.error,
+                    self.config.poll_interval_ms,
+                )
+        else:
+            log.info(
+                "触发键已关闭：每 %d ms 持续轮询（空闲兜底间隔不生效）",
+                self.config.poll_interval_ms,
+            )
+
+        try:
+            while not self._stop_event.is_set():
+                # 先清除唤醒标志再做本轮检查：热键/停止事件若在本轮期间到达，
+                # 等待会立即返回，不会丢失。
+                self._wake_event.clear()
+                now = self.clock()
+                if deadline is not None and now >= deadline:
+                    break
+                started = self.clock()
+                try:
+                    self.tick(started)
+                except Exception:
+                    # tick 已尽量吞掉异常；这里兜底，防止轮询线程因意外错误退出。
+                    log.exception("轮询发生未预期错误")
+                elapsed = self.clock() - started
+                interval_ms = self.current_poll_interval_ms(self.clock())
+                if interval_ms <= 0:
+                    wait: float | None = (
+                        None if deadline is None else max(0.0, deadline - self.clock())
+                    )
+                else:
+                    wait = max(0.0, interval_ms / 1000.0 - elapsed)
+                    if deadline is not None:
+                        wait = min(wait, max(0.0, deadline - self.clock()))
+                if wait is None:
+                    self._wake_event.wait()
+                elif wait > 0:
+                    self._wake_event.wait(wait)
+                elif elapsed <= 0:
+                    time.sleep(0.01)
+        finally:
+            if listener is not None:
+                listener.stop()
+            self._hotkey_listener = None
+            self._hotkey_gating = False
+            self._episode_active = False
+            self._episode_deadline = None
+
+    def current_poll_interval_ms(self, now: float | None = None) -> int:
+        """当前应使用的音频轮询间隔。
+
+        触发键启用时：按下触发键后，在 hotkey_probe_ms 探测窗口内使用 poll_interval_ms，
+        直到成功解除一次静音或探测窗口到期；其余空闲时间使用 idle_poll_interval_ms（0 表示关闭）。
+        未启用触发键（或监听失败回退）时始终使用 poll_interval_ms，保持对所有触发方式的兼容。
+        """
+        now = self.clock() if now is None else now
+        if not self._hotkey_gating:
+            return self.config.poll_interval_ms
+        if (
+            self._episode_active
+            and self._episode_deadline is not None
+            and now < self._episode_deadline
+        ):
+            return self.config.poll_interval_ms
+        return self.config.idle_poll_interval_ms
+
+    def _on_hotkey_down(self) -> None:
+        # 由低级键盘钩子线程调用：只更新探测窗口，不做音频枚举或日志 IO。
+        with self._lock:
+            self._episode_active = True
+            self._episode_deadline = self.clock() + self.config.hotkey_probe_ms / 1000.0
+        self._wake_event.set()
+
+    def _on_hotkey_up(self) -> None:
+        # 松开按键不再触发额外轮询：探测窗口会在解除成功或超时后自行结束。
+        return
 
     # -- 单次轮询 ---------------------------------------------------------
 
@@ -506,6 +845,7 @@ class GuardEngine:
 
             if capture:
                 self._in_capture = True
+                unmuted_any = False
                 for session in sessions:
                     if session.state != SESSION_STATE_ACTIVE or not session.muted:
                         continue
@@ -521,6 +861,7 @@ class GuardEngine:
                     first_in_round = session.key not in self._round_unmuted
                     self._round_unmuted.add(session.key)
                     self._total_interventions += 1
+                    unmuted_any = True
                     elapsed_ms = 0.0
                     if self._capture_started_at is not None:
                         elapsed_ms = max(0.0, (now - self._capture_started_at) * 1000.0)
@@ -540,6 +881,9 @@ class GuardEngine:
                             session.pid,
                             session.device_name or "未知设备",
                         )
+                if unmuted_any:
+                    # 本次触发已生效：停止高频探测，等待下一次按键或空闲兜底。
+                    self._episode_active = False
                 new_event = (
                     "微信输入法正在录音 · 轻音乐继续播放"
                     if self._round_unmuted
@@ -810,6 +1154,11 @@ def run_diagnose(config: GuardConfig) -> int:
         print(f"配置文件：{CONFIG_PATH}")
         print(f"受保护进程：{', '.join(config.protected_processes)}")
         print(
+            f"触发键：{config.hotkey or '未启用'}，按后探测窗 {config.hotkey_probe_ms} ms，"
+            f"活动轮询 {config.poll_interval_ms} ms，空闲兜底 "
+            f"{config.idle_poll_interval_ms} ms"
+        )
+        print(
             f"微信输入法录音中（检查全部活动麦克风）：{'是' if backend.capture_active() else '否'}"
         )
         capture_rows = backend.describe_voice_capture_sessions()
@@ -909,7 +1258,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if ok else 1
 
-    config = load_config()
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        log.error("配置错误：%s", exc)
+        if sys.stderr is not None:
+            print(f"配置错误：{exc}", file=sys.stderr)
+        return 2
 
     if args.diagnose:
         try:
@@ -932,13 +1287,17 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 backend = WindowsAudioBackend(config.voice_process)
                 engine = GuardEngine(backend, config)
+                trigger = f"触发键 {config.hotkey}" if config.hotkey else "触发键未启用"
                 log.info(
-                    "%s %s 启动（headless）：保护 %s，录音进程 %s，轮询 %d ms",
+                    "%s %s 启动（headless）：保护 %s，录音进程 %s，%s，"
+                    "按下探测每 %d ms，空闲兜底每 %d ms",
                     APP_NAME,
                     APP_VERSION,
                     ", ".join(config.protected_processes),
                     config.voice_process,
+                    trigger,
                     config.poll_interval_ms,
+                    config.idle_poll_interval_ms,
                 )
                 protected = ", ".join(config.protected_processes)
                 print(f"{APP_NAME} {APP_VERSION} 正在运行：保护 {protected}（Ctrl+C 退出）")
@@ -954,13 +1313,16 @@ def main(argv: list[str] | None = None) -> int:
 
         backend = WindowsAudioBackend(config.voice_process)
         engine = GuardEngine(backend, config)
+        trigger = f"触发键 {config.hotkey}" if config.hotkey else "触发键未启用"
         log.info(
-            "%s %s 启动（tray）：保护 %s，录音进程 %s，轮询 %d ms",
+            "%s %s 启动（tray）：保护 %s，录音进程 %s，%s，按下探测每 %d ms，空闲兜底每 %d ms",
             APP_NAME,
             APP_VERSION,
             ", ".join(config.protected_processes),
             config.voice_process,
+            trigger,
             config.poll_interval_ms,
+            config.idle_poll_interval_ms,
         )
         TrayApp(engine).run()
         return 0

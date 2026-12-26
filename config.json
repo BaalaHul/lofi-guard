@@ -4,5 +4,8 @@
   ],
   "state_file": "player.state",
   "voice_process": "wetype_update.exe",
-  "poll_interval_ms": 20
+  "hotkey": "RAlt",
+  "hotkey_probe_ms": 1500,
+  "poll_interval_ms": 20,
+  "idle_poll_interval_ms": 10000
 }
